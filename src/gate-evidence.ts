@@ -1049,6 +1049,44 @@ function clearWorkflowGateProof(
 	return retained;
 }
 
+/**
+ * #4164: the narrower repair_idle clear. An audited repair/reopen (#3389) is
+ * bookkeeping on a task whose code state did not change — the Stage-B code-QA
+ * receipts that verified that code (reviewer, test_engineer, critic) remain
+ * valid for it, and discarding them forced a full Stage-B re-verification of
+ * UNCHANGED code after the documented tests_run completion-gate catch-22
+ * escape (field: 2026-12-12 task 3.6 — reviewer APPROVED + TE PASS 81/81 on
+ * an untouched commit had to be re-earned after the administrative reopen).
+ *
+ * Still cleared alongside the verdict gates:
+ * - `pre_check` — the Stage-A proof is generation-scoped by its consumers:
+ *   the #2828 settlement-wedge scan treats an absent pre_check as the normal
+ *   post-repair_idle shape and refuses to repair an idle task whose
+ *   pre_check is still present, so retaining it would mask the wedge the
+ *   recovery exists for. The settlement-backed recovery re-stamps it fresh.
+ * - `critic_sounding_board` — the retry escalation ladder's criticSatisfied
+ *   is a bare presence check, so a retained receipt would violate its
+ *   exact-generation intent.
+ * - `council` — its completion barrier checks workflowGeneration anyway;
+ *   keeping presence and generation in sync avoids a half-stale read.
+ *
+ * The mutation invariant is untouched: `accepted_mutation` still clears the
+ * full set, so genuinely new work after a reopen always starts gateless. The
+ * retained Stage-B receipts cannot outlive a code change, and the only path
+ * from the reopened `idle` state back into Stage B is the settlement-backed
+ * recovery (#2828), which itself proves a COMMITTED accepted settlement for
+ * the code the receipts verified.
+ */
+function clearVerdictGateProof(
+	gates: Record<string, GateEvidence>,
+): Record<string, GateEvidence> {
+	const retained = { ...gates };
+	delete retained.pre_check;
+	delete retained.critic_sounding_board;
+	delete retained.council;
+	return retained;
+}
+
 function assertExpectedGeneration(
 	snapshot: TaskWorkflowSnapshot,
 	event: TaskWorkflowTransitionEvent,
@@ -1921,8 +1959,13 @@ function updateEvidenceForTransition(
 		...(existing?.gates ?? {}),
 	};
 
-	if (event.type === 'accepted_mutation' || event.type === 'repair_idle') {
+	if (event.type === 'accepted_mutation') {
 		gates = clearWorkflowGateProof(gates);
+	} else if (event.type === 'repair_idle') {
+		// #4164: an administrative reopen keeps the QA gate proofs that are
+		// still valid for the unchanged code (see clearVerdictGateProof);
+		// only the presence-read verdict gates are dropped.
+		gates = clearVerdictGateProof(gates);
 	}
 
 	if (event.type === 'stage_a_passed') {
