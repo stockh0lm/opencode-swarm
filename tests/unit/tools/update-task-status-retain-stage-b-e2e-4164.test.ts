@@ -3,22 +3,17 @@
  * only complete again on the old approvals when the operator opted in with
  * `retain_stage_b_verdicts: true`.
  *
- * Path exercised (all real code, no seams): verified task completed →
- * update_task_status force repair (in_progress, idle) → recover_stage_a_task
- * (settlement-backed Stage A; its justification is task-wide, not bound to
- * the reopened generation) → ONE advisory gate (critic_sounding_board) →
- * update_task_status completed.
+ * Path exercised (production code, no seams): verified task completed with a
+ * real v1 review route receipt (persistReviewRouteReceipt) and settled
+ * session-bound Stage-B route bindings -> update_task_status force repair
+ * (in_progress, idle) -> recover_stage_a_task (settlement-backed Stage A) ->
+ * ONE advisory gate (critic_sounding_board) -> update_task_status completed,
+ * which runs the completion route-receipt gate (routeGateAllowsTask).
  *  - Without the flag the completion is refused for missing reviewer and
- *    test_engineer: a reopen for a post-completion defect cannot be closed
- *    again with no new review.
- *  - With the flag the kept receipts complete the required gate set and the
- *    durable workflow reaches tests_run (the administrative catch-22 escape
- *    the opt-in exists for), so the completion is no longer refused for
- *    missing Stage-B gates. The tool's separate v1 review-route receipt
- *    check is not synthesized by this fixture (it is written by real Stage-B
- *    dispatches), so the positive case stops at the gate verdict; the
- *    reducer-level completion is pinned in
- *    tests/unit/workflow/repair-idle-retains-qa-gates-4164.test.ts.
+ *    test_engineer.
+ *  - With the flag the same architect session completes the task.
+ *  - A different architect session after the repair is pinned to whatever
+ *    the route gate actually does (see the last test).
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
@@ -28,9 +23,19 @@ import {
 	readTaskEvidenceRaw,
 	transitionTaskWorkflowEvidence,
 } from '../../../src/gate-evidence';
-import { ensureAgentSession, resetSwarmState } from '../../../src/state';
+import {
+	buildReviewRouteReceipt,
+	persistReviewRouteReceipt,
+	type ReviewRouteEvidence,
+} from '../../../src/review/routing-enforcement';
+import {
+	ensureAgentSession,
+	resetSwarmState,
+	swarmState,
+} from '../../../src/state';
 import { executeRecoverStageATask } from '../../../src/tools/recover-stage-a-task';
 import { executeUpdateTaskStatus } from '../../../src/tools/update-task-status';
+import { createIsolatedTestEnv } from '../../helpers/isolated-test-env.js';
 import { createSafeTestDir } from '../../helpers/safe-test-dir';
 import {
 	writeCommittedWal,
@@ -41,6 +46,7 @@ const ARCHITECT = 'arch-4164';
 
 let directory = '';
 let cleanup = (): void => {};
+let isolatedEnv: ReturnType<typeof createIsolatedTestEnv> | undefined;
 
 function writePlan(): void {
 	fs.writeFileSync(
@@ -74,6 +80,45 @@ function writePlan(): void {
 			2,
 		),
 	);
+}
+
+/** Real v1 route receipt + settled bindings for the standard 1+1 route. */
+async function seedRealRoute(): Promise<void> {
+	await persistReviewRouteReceipt({
+		projectRoot: directory,
+		receipt: buildReviewRouteReceipt({
+			sessionId: ARCHITECT,
+			taskId: '1.1',
+			complexity: 'standard',
+			semanticRisk: 'none',
+			requiredReviewers: ['1.1:reviewer:1'],
+			requiredTestEngineers: ['1.1:test_engineer:1'],
+		}),
+	});
+	const session = swarmState.agentSessions.get(ARCHITECT);
+	if (!session) throw new Error('architect session missing');
+	const binding = (
+		identity: string,
+		role: 'reviewer' | 'test_engineer',
+	): ReviewRouteEvidence => ({
+		identity,
+		role,
+		slotId: identity,
+		callId: `call-${identity}`,
+		childSessionId: `child-${identity}`,
+		sessionId: ARCHITECT,
+		taskId: '1.1',
+		generation: 1,
+	});
+	session.stageBRouteEvidence = new Map([
+		[
+			'1.1',
+			[
+				binding('1.1:reviewer:1', 'reviewer'),
+				binding('1.1:test_engineer:1', 'test_engineer'),
+			],
+		],
+	]);
 }
 
 /** accepted_mutation → Stage A → reviewer → test_engineer → complete@1. */
@@ -117,7 +162,10 @@ async function completeVerifiedTask(): Promise<void> {
  * Reopen with the force repair, recover Stage A through the tool, record one
  * advisory gate, then ask update_task_status to complete the task.
  */
-async function reopenAndRecomplete(retain: boolean | 'omit') {
+async function reopenAndRecomplete(
+	retain: boolean | 'omit',
+	completionSession = ARCHITECT,
+) {
 	const ctx = { sessionID: ARCHITECT } as ToolContext;
 	const repair = await executeUpdateTaskStatus(
 		{
@@ -162,25 +210,34 @@ async function reopenAndRecomplete(retain: boolean | 'omit') {
 		transitionId: 'sb-fresh:1.1',
 	});
 
+	if (completionSession !== ARCHITECT) {
+		ensureAgentSession(completionSession, 'architect', directory);
+	}
 	return executeUpdateTaskStatus(
 		{ task_id: '1.1', status: 'completed' },
 		directory,
-		ctx,
+		{ sessionID: completionSession } as ToolContext,
 	);
 }
 
 beforeEach(async () => {
+	isolatedEnv = createIsolatedTestEnv();
 	resetSwarmState();
 	({ dir: directory, cleanup } = createSafeTestDir('uts-retain-e2e-4164-'));
+	// Project marker: stops project-boundary walk-up from claiming a host .swarm/.
+	fs.mkdirSync(path.join(directory, '.opencode'), { recursive: true });
 	fs.mkdirSync(path.join(directory, '.swarm'), { recursive: true });
 	writePlan();
 	ensureAgentSession(ARCHITECT, 'architect', directory);
 	await completeVerifiedTask();
+	await seedRealRoute();
 });
 
 afterEach(() => {
 	resetSwarmState();
 	cleanup();
+	isolatedEnv?.cleanup();
+	isolatedEnv = undefined;
 });
 
 describe('force repair → recover_stage_a_task → completion (#4164)', () => {
@@ -209,17 +266,53 @@ describe('force repair → recover_stage_a_task → completion (#4164)', () => {
 		});
 	}
 
-	test('with retain_stage_b_verdicts: true, the kept receipts satisfy the Stage-B gates', async () => {
+	test('with retain_stage_b_verdicts: true, the same architect session completes with no new review', async () => {
 		const completion = await reopenAndRecomplete(true);
 
+		expect(completion.success).toBe(true);
 		const evidence = readTaskEvidenceRaw(directory, '1.1');
-		expect(evidence?.workflow).toMatchObject({
-			state: 'tests_run',
-			generation: 2,
-		});
+		expect(evidence?.workflow?.state).toBe('complete');
 		expect(evidence?.gates.reviewer?.sessionId).toBe('ses-reviewer-setup');
 		expect(evidence?.gates.test_engineer?.sessionId).toBe('ses-te-setup');
+		const plan = JSON.parse(
+			fs.readFileSync(path.join(directory, '.swarm', 'plan.json'), 'utf-8'),
+		);
+		expect(plan.phases[0].tasks[0].status).toBe('completed');
+	});
+
+	test('route-gate premise: without settled route bindings the retained completion is refused by the v1 route receipt check', async () => {
+		const session = swarmState.agentSessions.get(ARCHITECT);
+		if (!session) throw new Error('architect session missing');
+		session.stageBRouteEvidence = new Map();
+
+		const completion = await reopenAndRecomplete(true);
+
+		expect(completion.success).toBe(false);
 		const detail = [completion.message, ...(completion.errors ?? [])].join(' ');
+		expect(detail).toContain(
+			'has not satisfied its exact v1 review route receipt',
+		);
 		expect(detail).not.toContain('Missing gates');
+		expect(readTaskEvidenceRaw(directory, '1.1')?.workflow?.state).toBe(
+			'tests_run',
+		);
+	});
+
+	// The v1 route receipt and its bindings are session-bound (ARCHITECT).
+	// Retaining the Stage-B verdicts does not transfer them: a different
+	// architect session cannot complete the reopened task on the old approvals.
+	test('a different architect session after the retained repair is refused by the v1 route receipt check', async () => {
+		const completion = await reopenAndRecomplete(true, 'arch-4164-other');
+
+		expect(completion.success).toBe(false);
+		const detail = [completion.message, ...(completion.errors ?? [])].join(' ');
+		expect(detail).toContain(
+			'has not satisfied its exact v1 review route receipt',
+		);
+		expect(detail).not.toContain('Missing gates');
+		const plan = JSON.parse(
+			fs.readFileSync(path.join(directory, '.swarm', 'plan.json'), 'utf-8'),
+		);
+		expect(plan.phases[0].tasks[0].status).toBe('in_progress');
 	});
 });

@@ -53,6 +53,10 @@ review.
   or to the code the receipts verified, so nothing re-checks kept receipts
   against the code. Never set the flag when reopening for a defect or for new
   work.
+- Completion after a retained reopen still has to pass the exact v1 review
+  route gate, which is bound to the architect session that ran Stage B. A
+  different or restarted architect session is refused with the route-receipt
+  error and must re-run Stage B.
 - The mutation invariant is unchanged: an `accepted_mutation` after the reopen
   still clears the full gate set, so new coder work always starts gateless.
 - The `tests_run` completion-gate catch-22 itself is unchanged by design;
