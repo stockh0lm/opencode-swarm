@@ -32,7 +32,8 @@ without re-reviewing unchanged code.
 
 The mutation invariant is untouched: `accepted_mutation` still clears the
 full gate set, so genuinely new work after a reopen always starts gateless,
-and the retained receipts can never outlive a code change.
+and the retained receipts cannot outlive an accepted mutation. Receipts carry
+no code digest, so out-of-band edits are not detected.
 
 ## Caveats
 

@@ -1071,11 +1071,12 @@ function clearWorkflowGateProof(
  *   keeping presence and generation in sync avoids a half-stale read.
  *
  * The mutation invariant is untouched: `accepted_mutation` still clears the
- * full set, so genuinely new work after a reopen always starts gateless. The
- * retained Stage-B receipts cannot outlive a code change, and the only path
- * from the reopened `idle` state back into Stage B is the settlement-backed
- * recovery (#2828), which itself proves a COMMITTED accepted settlement for
- * the code the receipts verified.
+ * full set (via clearWorkflowGateProof), so genuinely new work after a reopen
+ * always starts gateless. The retained Stage-B receipts cannot outlive an
+ * ACCEPTED MUTATION; they carry no code digest, so out-of-band edits are not
+ * detected. The only path from the reopened `idle` state back into Stage B is
+ * the settlement-backed recovery (#2828), which itself proves a COMMITTED
+ * accepted settlement for the code the receipts verified.
  */
 function clearVerdictGateProof(
 	gates: Record<string, GateEvidence>,

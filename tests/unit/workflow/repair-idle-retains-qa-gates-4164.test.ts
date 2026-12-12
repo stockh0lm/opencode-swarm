@@ -201,4 +201,66 @@ describe('repair_idle gate-proof retention (#4164)', () => {
 		expect(evidence?.gates.reviewer).toBeDefined();
 		expect(evidence?.gates.test_engineer).toBeDefined();
 	});
+
+	test('dispatch_attempted + dispatch_no_mutation after repair keeps idle and blocks progress', async () => {
+		await buildVerifiedTask('7.5');
+		await reopenViaRepair('7.5');
+
+		await transitionTaskWorkflowEvidence(directory, '7.5', {
+			type: 'dispatch_attempted',
+			agentType: 'coder',
+			expectedGeneration: 2,
+			transitionId: 'dispatch:7.5',
+		});
+		await transitionTaskWorkflowEvidence(directory, '7.5', {
+			type: 'dispatch_no_mutation',
+			agentType: 'coder',
+			expectedGeneration: 2,
+			transitionId: 'no-mutation:7.5',
+		});
+
+		const evidence = readTaskEvidenceRaw(directory, '7.5');
+		expect(evidence?.workflow?.state).toBe('idle');
+		expect(evidence?.gates.reviewer).toBeDefined();
+		expect(evidence?.gates.test_engineer).toBeDefined();
+		expect(evidence?.gates.critic).toBeDefined();
+
+		await expect(
+			transitionTaskWorkflowEvidence(directory, '7.5', {
+				type: 'stage_a_passed',
+				expectedGeneration: 2,
+				transitionId: 'stage-a:7.5',
+			}),
+		).rejects.toThrow('TASK_WORKFLOW_CODER_MUTATION_REQUIRED');
+		await expect(
+			transitionTaskWorkflowEvidence(directory, '7.5', {
+				type: 'task_completed',
+				expectedGeneration: 2,
+				transitionId: 'complete:7.5',
+			}),
+		).rejects.toThrow('TASK_WORKFLOW_QA_REQUIRED');
+	});
+
+	test('sounding board alone after repair does not reach tests_run', async () => {
+		await buildVerifiedTask('7.6');
+		await reopenViaRepair('7.6');
+
+		await transitionTaskWorkflowEvidence(directory, '7.6', {
+			type: 'gate_recorded',
+			gate: 'critic_sounding_board',
+			sessionId: 'ses-sb-alone',
+			expectedGeneration: 2,
+			transitionId: 'sb-alone:7.6',
+		});
+
+		const evidence = readTaskEvidenceRaw(directory, '7.6');
+		expect(evidence?.workflow?.state).toBe('idle');
+		await expect(
+			transitionTaskWorkflowEvidence(directory, '7.6', {
+				type: 'task_completed',
+				expectedGeneration: 2,
+				transitionId: 'complete:7.6',
+			}),
+		).rejects.toThrow('TASK_WORKFLOW_QA_REQUIRED');
+	});
 });
