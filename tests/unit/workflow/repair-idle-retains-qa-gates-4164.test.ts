@@ -1,11 +1,17 @@
 /**
- * #4164: repair_idle retains the QA gate proofs (pre_check, reviewer,
- * test_engineer, critic) that are still valid for the unchanged code, and
- * clears only the presence-read verdict gates (critic_sounding_board,
- * council).
+ * #4164: repair_idle retention is an explicit operator opt-in. A repair_idle
+ * event carrying `retainStageBVerdicts: true` (update_task_status force
+ * repair `retain_stage_b_verdicts: true`) keeps the Stage-B receipts
+ * (reviewer, test_engineer, critic) for unchanged code and clears pre_check
+ * plus the presence-read verdict gates (critic_sounding_board, council).
+ * Without the flag, repair_idle clears the full workflow gate set exactly as
+ * accepted_mutation does.
  *
- * Pins three properties:
- *  1. the retain/clear split itself;
+ * Pins four properties:
+ *  0. the default: repair_idle WITHOUT the flag clears every gate proof, so a
+ *     reopen for a post-completion defect cannot be completed again on the
+ *     stale approvals (recovery + one advisory gate does not reach tests_run);
+ *  1. the opt-in retain/clear split itself;
  *  2. the catch-22 completion path — after an administrative reopen, the
  *     settlement-backed Stage A recovery plus ONE fresh binding completes
  *     the required set and reaches tests_run WITHOUT re-dispatching
@@ -82,8 +88,16 @@ async function buildVerifiedTask(taskId: string): Promise<void> {
 	expect(settled?.workflow?.state).toBe('tests_run');
 }
 
-/** The documented catch-22 escape: blocked → audited repair reopen (idle). */
-async function reopenViaRepair(taskId: string): Promise<void> {
+/**
+ * The documented catch-22 escape: blocked → audited repair reopen (idle).
+ * `retain` is the event's retainStageBVerdicts field; 'omit' leaves it off
+ * entirely (the shape every pre-#4164 producer emitted). An explicit sentinel,
+ * not `undefined`: passing `undefined` would select the default parameter.
+ */
+async function reopenViaRepair(
+	taskId: string,
+	retain: boolean | 'omit' = true,
+): Promise<void> {
 	await transitionTaskWorkflowEvidence(directory, taskId, {
 		type: 'task_blocked',
 		expectedGeneration: 1,
@@ -93,10 +107,81 @@ async function reopenViaRepair(taskId: string): Promise<void> {
 		type: 'repair_idle',
 		expectedGeneration: 1,
 		transitionId: `repair:${taskId}`,
+		...(retain === 'omit' ? {} : { retainStageBVerdicts: retain }),
 	});
 }
 
-describe('repair_idle gate-proof retention (#4164)', () => {
+describe('repair_idle default full clear (#4164)', () => {
+	for (const [label, retain] of [
+		['flag absent', 'omit'],
+		['flag false', false],
+	] as const) {
+		test(`repair_idle with ${label} clears every workflow gate proof`, async () => {
+			const taskId = retain === 'omit' ? '6.1' : '6.2';
+			await buildVerifiedTask(taskId);
+			await transitionTaskWorkflowEvidence(directory, taskId, {
+				type: 'gate_recorded',
+				gate: 'council',
+				sessionId: 'ses-council-default',
+				expectedGeneration: 1,
+				transitionId: `council:default-${taskId}`,
+			});
+			await reopenViaRepair(taskId, retain);
+
+			const evidence = readTaskEvidenceRaw(directory, taskId);
+			expect(evidence?.workflow).toMatchObject({
+				generation: 2,
+				state: 'idle',
+			});
+			for (const gate of [
+				'pre_check',
+				'reviewer',
+				'test_engineer',
+				'critic',
+				'critic_sounding_board',
+				'council',
+			]) {
+				expect(evidence?.gates[gate]).toBeUndefined();
+			}
+		});
+	}
+
+	test('without the flag, recovery + one advisory gate cannot complete on stale approvals', async () => {
+		await buildVerifiedTask('6.3');
+		await reopenViaRepair('6.3', 'omit');
+
+		// The settlement-backed recovery still re-earns Stage A (its
+		// justification is task-wide, not bound to this generation) ...
+		await transitionTaskWorkflowEvidence(directory, '6.3', {
+			type: 'stage_a_passed',
+			settlementRecovery: true,
+			expectedGeneration: 2,
+			transitionId: 'recovery:6.3',
+		});
+		// ... but one advisory binding no longer completes the required set:
+		// the reviewer/test_engineer verdicts must be re-earned.
+		await transitionTaskWorkflowEvidence(directory, '6.3', {
+			type: 'gate_recorded',
+			gate: 'critic_sounding_board',
+			sessionId: 'ses-sb-fresh',
+			expectedGeneration: 2,
+			transitionId: 'sb-fresh:6.3',
+		});
+		const evidence = readTaskEvidenceRaw(directory, '6.3');
+		expect(evidence?.workflow?.state).toBe('pre_check_passed');
+		expect(evidence?.gates.reviewer).toBeUndefined();
+		expect(evidence?.gates.test_engineer).toBeUndefined();
+		await expect(
+			transitionTaskWorkflowEvidence(directory, '6.3', {
+				type: 'task_completed',
+				expectedGeneration: 2,
+				transitionId: 'complete:6.3',
+			}),
+		).rejects.toThrow('TASK_WORKFLOW_QA_REQUIRED');
+	});
+});
+
+describe('repair_idle opt-in gate-proof retention (#4164)', () => {
 	test('repair retains the QA gate proofs and clears the verdict gates', async () => {
 		await buildVerifiedTask('7.1');
 		await reopenViaRepair('7.1');
