@@ -82,6 +82,22 @@ function writePlan(): void {
 	);
 }
 
+function routeBinding(
+	identity: string,
+	role: 'reviewer' | 'test_engineer',
+): ReviewRouteEvidence {
+	return {
+		identity,
+		role,
+		slotId: identity,
+		callId: `call-${identity}`,
+		childSessionId: `child-${identity}`,
+		sessionId: ARCHITECT,
+		taskId: '1.1',
+		generation: 1,
+	};
+}
+
 /** Real v1 route receipt + settled bindings for the standard 1+1 route. */
 async function seedRealRoute(): Promise<void> {
 	await persistReviewRouteReceipt({
@@ -97,19 +113,7 @@ async function seedRealRoute(): Promise<void> {
 	});
 	const session = swarmState.agentSessions.get(ARCHITECT);
 	if (!session) throw new Error('architect session missing');
-	const binding = (
-		identity: string,
-		role: 'reviewer' | 'test_engineer',
-	): ReviewRouteEvidence => ({
-		identity,
-		role,
-		slotId: identity,
-		callId: `call-${identity}`,
-		childSessionId: `child-${identity}`,
-		sessionId: ARCHITECT,
-		taskId: '1.1',
-		generation: 1,
-	});
+	const binding = routeBinding;
 	session.stageBRouteEvidence = new Map([
 		[
 			'1.1',
@@ -122,7 +126,7 @@ async function seedRealRoute(): Promise<void> {
 }
 
 /** accepted_mutation → Stage A → reviewer → test_engineer → complete@1. */
-async function completeVerifiedTask(): Promise<void> {
+async function completeVerifiedTask(durableRoute = false): Promise<void> {
 	await transitionTaskWorkflowEvidence(directory, '1.1', {
 		type: 'accepted_mutation',
 		agentType: 'coder',
@@ -138,6 +142,9 @@ async function completeVerifiedTask(): Promise<void> {
 		type: 'stage_b_completed',
 		gate: 'reviewer',
 		sessionId: 'ses-reviewer-setup',
+		...(durableRoute
+			? { routeBinding: routeBinding('1.1:reviewer:1', 'reviewer') }
+			: {}),
 		expectedGeneration: 1,
 		transitionId: 'reviewer:setup-1.1',
 	});
@@ -145,6 +152,9 @@ async function completeVerifiedTask(): Promise<void> {
 		type: 'stage_b_completed',
 		gate: 'test_engineer',
 		sessionId: 'ses-te-setup',
+		...(durableRoute
+			? { routeBinding: routeBinding('1.1:test_engineer:1', 'test_engineer') }
+			: {}),
 		expectedGeneration: 1,
 		transitionId: 'te:setup-1.1',
 	});
@@ -229,8 +239,6 @@ beforeEach(async () => {
 	fs.mkdirSync(path.join(directory, '.swarm'), { recursive: true });
 	writePlan();
 	ensureAgentSession(ARCHITECT, 'architect', directory);
-	await completeVerifiedTask();
-	await seedRealRoute();
 });
 
 afterEach(() => {
@@ -241,6 +249,11 @@ afterEach(() => {
 });
 
 describe('force repair → recover_stage_a_task → completion (#4164)', () => {
+	beforeEach(async () => {
+		await completeVerifiedTask();
+		await seedRealRoute();
+	});
+
 	for (const retain of ['omit', false] as const) {
 		test(`without the opt-in (${String(retain)}), completion is refused for missing reviewer/test_engineer`, async () => {
 			const completion = await reopenAndRecomplete(retain);
@@ -310,6 +323,58 @@ describe('force repair → recover_stage_a_task → completion (#4164)', () => {
 			'has not satisfied its exact v1 review route receipt',
 		);
 		expect(detail).not.toContain('Missing gates');
+		const plan = JSON.parse(
+			fs.readFileSync(path.join(directory, '.swarm', 'plan.json'), 'utf-8'),
+		);
+		expect(plan.phases[0].tasks[0].status).toBe('in_progress');
+	});
+});
+
+// Real dispatch clears LIVE stageBRouteEvidence once the session reaches
+// 'complete' (clearStageBRouteEvidence). After a reopen the route gate is then
+// satisfied only by DURABLE routeBinding rows on the stage_b_completed events.
+describe('durable route bindings after real completion (#4164)', () => {
+	beforeEach(async () => {
+		await completeVerifiedTask(true);
+		await persistReviewRouteReceipt({
+			projectRoot: directory,
+			receipt: buildReviewRouteReceipt({
+				sessionId: ARCHITECT,
+				taskId: '1.1',
+				complexity: 'standard',
+				semanticRisk: 'none',
+				requiredReviewers: ['1.1:reviewer:1'],
+				requiredTestEngineers: ['1.1:test_engineer:1'],
+			}),
+		});
+		const session = swarmState.agentSessions.get(ARCHITECT);
+		if (!session) throw new Error('architect session missing');
+		session.stageBRouteEvidence = new Map();
+		session.taskWorkflowStates.set('1.1', 'complete');
+	});
+
+	test('retained reopen completes via durable route bindings (live bindings cleared as after real completion)', async () => {
+		const completion = await reopenAndRecomplete(true);
+
+		expect(completion.success).toBe(true);
+		const evidence = readTaskEvidenceRaw(directory, '1.1');
+		expect(evidence?.workflow?.state).toBe('complete');
+		expect(evidence?.gates.reviewer?.sessionId).toBe('ses-reviewer-setup');
+		expect(evidence?.gates.test_engineer?.sessionId).toBe('ses-te-setup');
+		const plan = JSON.parse(
+			fs.readFileSync(path.join(directory, '.swarm', 'plan.json'), 'utf-8'),
+		);
+		expect(plan.phases[0].tasks[0].status).toBe('completed');
+	});
+
+	test('same durable setup without the opt-in is refused for missing reviewer/test_engineer', async () => {
+		const completion = await reopenAndRecomplete('omit');
+
+		expect(completion.success).toBe(false);
+		const detail = [completion.message, ...(completion.errors ?? [])].join(' ');
+		const missing = detail.match(/Missing gates: \[([^\]]*)\]/);
+		expect(missing?.[1]).toContain('reviewer');
+		expect(missing?.[1]).toContain('test_engineer');
 		const plan = JSON.parse(
 			fs.readFileSync(path.join(directory, '.swarm', 'plan.json'), 'utf-8'),
 		);
